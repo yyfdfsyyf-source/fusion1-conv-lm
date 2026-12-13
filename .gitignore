@@ -1,0 +1,18 @@
+# 训练产物与数据（体积大，不进仓库）
+results/
+data/*.bin
+data/clean*/
+data/raw*/
+data/synthetic*/
+data/*.lock
+
+# 保留词表，便于复现分词
+!data/tokenizer_cn.json
+data/tinyshakespeare.txt
+
+# 备份/临时文件
+*.bak
+__pycache__/
+*.pyc
+.bench/
+*.log

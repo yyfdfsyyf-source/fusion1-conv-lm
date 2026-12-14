@@ -1,0 +1,90 @@
+{
+  "config": {
+    "vocab_size": 6000,
+    "d_model": 64,
+    "n_layers": 2,
+    "n_heads": 2,
+    "n_kv_heads": 1,
+    "head_dim": 32,
+    "ffn_hidden": 128,
+    "max_seq": 16,
+    "rope_theta": 10000.0,
+    "rope_factor": 1.0,
+    "attn_type": "gqa",
+    "use_qk_norm": true,
+    "use_moe": false,
+    "n_experts": 4,
+    "top_k": 2,
+    "expert_hidden": 128,
+    "shared_expert": true,
+    "use_mtp": false,
+    "mtp_weight": 0.3,
+    "use_hyper": false,
+    "hc_streams": 2,
+    "tie_embeddings": true,
+    "dropout": 0.0,
+    "ternary": false,
+    "kv_lora_rank": 64,
+    "rope_head_dim": 16,
+    "diff_layers": 2
+  },
+  "steps": 400,
+  "history": [
+    {
+      "step": 0,
+      "loss": 8.7383,
+      "train_acc": 0.168,
+      "test_acc": 0.164
+    },
+    {
+      "step": 50,
+      "loss": 2.8831,
+      "train_acc": 0.713,
+      "test_acc": 0.713
+    },
+    {
+      "step": 100,
+      "loss": 0.9178,
+      "train_acc": 0.802,
+      "test_acc": 0.8
+    },
+    {
+      "step": 150,
+      "loss": 0.5669,
+      "train_acc": 0.801,
+      "test_acc": 0.8
+    },
+    {
+      "step": 200,
+      "loss": 0.5367,
+      "train_acc": 0.802,
+      "test_acc": 0.799
+    },
+    {
+      "step": 250,
+      "loss": 0.5237,
+      "train_acc": 0.799,
+      "test_acc": 0.805
+    },
+    {
+      "step": 300,
+      "loss": 0.5131,
+      "train_acc": 0.8,
+      "test_acc": 0.802
+    },
+    {
+      "step": 350,
+      "loss": 0.5133,
+      "train_acc": 0.804,
+      "test_acc": 0.801
+    },
+    {
+      "step": 399,
+      "loss": 0.5132,
+      "train_acc": 0.802,
+      "test_acc": 0.803
+    }
+  ],
+  "final_train": 0.802,
+  "final_test": 0.803
+}

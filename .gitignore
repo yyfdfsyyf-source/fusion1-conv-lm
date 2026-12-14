@@ -1,5 +1,6 @@
 # 训练产物与数据（体积大，不进仓库）
-results/
+results/*
+!results/*.json
 data/*.bin
 data/clean*/
 data/raw*/

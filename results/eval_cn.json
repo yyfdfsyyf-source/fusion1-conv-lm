@@ -1,0 +1,194 @@
+{
+  "checkpoint": "/workspace/fusion1/results/fusion1_cn_grpo.pt",
+  "val": {
+    "loss": 7.7798,
+    "ppl": 2391.8
+  },
+  "stages": {
+    "base": {
+      "loss": 7.7575,
+      "ppl": 2339.16
+    },
+    "sft": {
+      "loss": 7.9054,
+      "ppl": 2711.78
+    },
+    "dpo": {
+      "loss": 7.9094,
+      "ppl": 2722.63
+    },
+    "grpo": {
+      "loss": 7.9095,
+      "ppl": 2723.14
+    }
+  },
+  "arith": {
+    "acc": 0.0,
+    "n": 40,
+    "cot": false,
+    "add": 0.0,
+    "sub": 0.0,
+    "mul": 0.0
+  },
+  "arith_cot": {
+    "acc": 0.0,
+    "n": 40,
+    "cot": true,
+    "add": 0.0,
+    "sub": 0.0,
+    "mul": 0.0
+  },
+  "rag": {
+    "with_context": 0.0,
+    "without_context": 0.0,
+    "n": 40
+  },
+  "tool": {
+    "format_acc": 0.25,
+    "answer_acc": 0.0,
+    "n": 40
+  },
+  "instruct": {
+    "exact": 0.2,
+    "n": 20
+  },
+  "tool_multi": {
+    "format_acc": 0.292,
+    "answer_acc": 0.0,
+    "n": 24
+  },
+  "context": {
+    "em": 0.0,
+    "n": 20
+  },
+  "logit_lens": {
+    "prompt": "<|user|>春天的花开得很美<|assistant|>",
+    "layers": [
+      {
+        "layer": 1,
+        "top5": [
+          "，",
+          "。",
+          "了",
+          "的",
+          "一"
+        ]
+      },
+      {
+        "layer": 2,
+        "top5": [
+          "。",
+          "，",
+          "的",
+          "了",
+          "一"
+        ]
+      },
+      {
+        "layer": 3,
+        "top5": [
+          "。",
+          "，",
+          "的",
+          "一",
+          "”"
+        ]
+      },
+      {
+        "layer": 4,
+        "top5": [
+          "。",
+          "，",
+          "的",
+          "\n",
+          "了"
+        ]
+      }
+    ],
+    "final_top5": [
+      "。",
+      "，",
+      "的",
+      "\n",
+      "了"
+    ]
+  },
+  "layer_skip": {
+    "curve": [
+      {
+        "layer": 1,
+        "agreement": 0.295,
+        "compute_frac": 0.25
+      },
+      {
+        "layer": 2,
+        "agreement": 0.515,
+        "compute_frac": 0.5
+      },
+      {
+        "layer": 3,
+        "agreement": 0.623,
+        "compute_frac": 0.75
+      },
+      {
+        "layer": 4,
+        "agreement": 1.0,
+        "compute_frac": 1.0
+      }
+    ],
+    "suggested_exit_layer": 4,
+    "est_compute_saving": 0.0
+  },
+  "sae": {
+    "tokens": 30720,
+    "d_model": 448,
+    "dict_size": 1792,
+    "l0": 968.39,
+    "recon_cosine": 0.9976,
+    "recon_mse": 4.88671,
+    "dead_features": 1,
+    "steps": 300
+  },
+  "diffusion": {
+    "steps": 120,
+    "mask_ratio": 0.5,
+    "masked_token_acc": 0.036,
+    "layers": 2
+  },
+  "quant": {
+    "fp32_loss": 7.7798,
+    "fp32_ppl": 2391.71,
+    "int8_loss": 7.7797,
+    "int8_ppl": 2391.56,
+    "ternary_loss": 9.5334,
+    "ternary_ppl": 13812.93,
+    "params": 19087229,
+    "linear_params": 19072704,
+    "fp32_mb": 76.35,
+    "int8_mb_est": 19.13,
+    "ternary_mb_est": 4.83,
+    "quant_seconds": 35.4
+  },
+  "long_context": [
+    {
+      "seq_len": 128,
+      "yarn_factor": 1.0,
+      "loss": 7.8504
+    },
+    {
+      "seq_len": 256,
+      "yarn_factor": 2.0,
+      "loss": 7.8313
+    },
+    {
+      "seq_len": 384,
+      "yarn_factor": 3.0,
+      "loss": 7.8747
+    },
+    {
+      "seq_len": 512,
+      "yarn_factor": 4.0,
+      "loss": 7.9023
+    }
+  ]
+}

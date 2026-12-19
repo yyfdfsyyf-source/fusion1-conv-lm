@@ -35,6 +35,7 @@ class Config:
         max_loops: int = 4,
         train_loop_min: int = 2,
         train_loop_max: int = 3,
+        loop_sample_weights: tuple[float, ...] | None = None,
         loop_drop: float = 0.05,
         dropout: float = 0.0,
         norm_eps: float = 1e-6,
@@ -47,6 +48,13 @@ class Config:
         attn_head_dim: int = 64,
         use_dense: bool = False,
         dense_scale: float = 1.0,
+        use_ngram: bool = False,
+        ngram_ns: tuple[int, ...] = (2, 3, 4, 5, 6),
+        ngram_buckets: int = 16384,
+        ngram_dim: int = 64,
+        use_word_ngram: bool = False,
+        word_ns: tuple[int, ...] = (1, 2, 3),
+        word_buckets: int = 8192,
         **kwargs,
     ):
         self.vocab_size = vocab_size
@@ -60,6 +68,10 @@ class Config:
         self.max_loops = max_loops
         self.train_loop_min = train_loop_min
         self.train_loop_max = train_loop_max
+        # 训练 loop 圈数采样权重, 长度=max_loops-train_loop_min+1 (对应 min..max_loops)。
+        # None 时走默认: 最低圈数(train_loop_min)降权, 其余均等 -> 降低 2 的概率。
+        self.loop_sample_weights = (tuple(loop_sample_weights)
+                                    if loop_sample_weights is not None else None)
         self.loop_drop = loop_drop
         self.dropout = dropout
         self.norm_eps = norm_eps
@@ -72,6 +84,13 @@ class Config:
         self.attn_head_dim = attn_head_dim
         self.use_dense = use_dense
         self.dense_scale = dense_scale
+        self.use_ngram = use_ngram
+        self.ngram_ns = tuple(ngram_ns)
+        self.ngram_buckets = ngram_buckets
+        self.ngram_dim = ngram_dim
+        self.use_word_ngram = use_word_ngram
+        self.word_ns = tuple(word_ns)
+        self.word_buckets = word_buckets
         self.extra = kwargs
 
     @property
@@ -86,7 +105,8 @@ class Config:
 
     def __repr__(self) -> str:
         return (f"Config(d={self.d_model}, ffn={self.ffn_hidden}, core={self.core_dilations}, "
-                f"loops={self.train_loop_min}-{self.train_loop_max}/{self.max_loops}, "
+                f"loops={self.train_loop_min}-{self.max_loops}(train_max={self.train_loop_max}, "
+                f"w={self.loop_sample_weights}), "
                 f"seq={self.max_seq}, vocab={self.vocab_size})")
 
 
@@ -216,6 +236,69 @@ class GQASlidingAttention(nn.Module):
         return self.o_proj(y)
 
 
+class NgramEmbedding(nn.Module):
+    """Trainable, checkpoint-resident n-gram memory with TWO channels.
+
+    - char channel: character n-grams (cfg.ngram_ns, e.g. 2/3/4/5/6) ending at
+      each position; captures morphology and long fixed phrases.
+    - word channel: jieba word n-grams (cfg.word_ns, e.g. 1/2/3) read from a
+      parallel word_ids tensor; captures word-level facts ("中国的首都"->"北京").
+
+    Each channel has its OWN embedding table and its OWN zero-initialised gate,
+    so at init both contribute exactly 0 (host model stays bit-exact). Training
+    unlocks the gates, then the embeddings learn high-frequency co-occurrences
+    from next-token loss and store them in the checkpoint. This replaces the
+    hard-coded inference-only ngram_memory.py fact table.
+    """
+
+    HASH_PRIME = 1000003
+
+    def __init__(self, cfg: Config):
+        super().__init__()
+        r = cfg.ngram_dim
+        # char channel
+        self.ns = tuple(cfg.ngram_ns)
+        self.nbucket = cfg.ngram_buckets
+        self.emb = nn.Embedding(self.nbucket, r)
+        self.proj = nn.Linear(r, cfg.d_model, bias=False)
+        self.gate = nn.Parameter(torch.zeros(1))
+        # word channel (independent table + gate)
+        self.use_word = bool(cfg.use_word_ngram)
+        self.word_ns = tuple(cfg.word_ns)
+        self.word_bucket = cfg.word_buckets
+        if self.use_word:
+            self.wemb = nn.Embedding(self.word_bucket, r)
+            self.wproj = nn.Linear(r, cfg.d_model, bias=False)
+            self.wgate = nn.Parameter(torch.zeros(1))
+
+    def _hash_grams(self, ids: torch.Tensor, ns, nbucket: int) -> torch.Tensor:
+        """[B,T,G] bucket indices for n-grams ending at each position."""
+        b, t = ids.shape
+        out = []
+        for n in ns:
+            pad = F.pad(ids, (n - 1, 0), value=0)
+            g = pad.unfold(1, n, 1).long()
+            h = torch.full((b, t), n, device=ids.device, dtype=torch.long)
+            for k in range(n):
+                h = (h * self.HASH_PRIME + g[..., k] + 1) % nbucket
+            valid = torch.arange(t, device=ids.device) >= (n - 1)
+            h = torch.where(valid[None, :], h, torch.zeros_like(h))
+            out.append(h)
+        return torch.stack(out, dim=-1)
+
+    def forward(self, ids: torch.Tensor, word_ids=None) -> torch.Tensor:
+        h = self._hash_grams(ids, self.ns, self.nbucket)      # [B,T,G]
+        v = self.emb(h).sum(dim=2)                           # [B,T,r]
+        out = self.gate.to(v.dtype) * self.proj(v)
+        if self.use_word and word_ids is not None:
+            # word_ids 由 32768-hash 生成, 取模适配更小的表
+            word_ids = word_ids % self.word_bucket
+            wh = self._hash_grams(word_ids, self.word_ns, self.word_bucket)
+            wv = self.wemb(wh).sum(dim=2)
+            out = out + self.wgate.to(wv.dtype) * self.wproj(wv)
+        return out
+
+
 class FusionConv(nn.Module):
     def __init__(self, cfg: Config):
         super().__init__()
@@ -250,6 +333,8 @@ class FusionConv(nn.Module):
         if cfg.use_dense:
             self.dense_norm = nn.ModuleList([RMSNorm(d, cfg.norm_eps) for _ in range(n_slots)])
             self.dense_w = nn.Parameter(torch.zeros(cfg.max_loops + 2, n_slots))
+        # --- trainable n-gram memory (zero-gated soft unlock) ---
+        self.ngram = NgramEmbedding(cfg) if cfg.use_ngram else None
         self.layers = list(self.prelude) + list(self.core) + list(self.coda)
         self._init_weights()
 
@@ -273,11 +358,24 @@ class FusionConv(nn.Module):
                     nn.init.constant_(module.bias, 1.0 if name.endswith("gate_conv") else 0.0)
 
     def _sample_k(self) -> int:
+        # 推理: 保持旧行为, 返回 train_loop_max (评测脚本一般显式传 n_loops=4)
         if not self.training:
             return self.cfg.train_loop_max
+        # 早退: 小概率 k=0, 直接走 prelude->coda
         if self.cfg.loop_drop > 0.0 and torch.rand(()).item() < self.cfg.loop_drop:
             return 0
-        return int(torch.randint(self.cfg.train_loop_min, self.cfg.train_loop_max + 1, (1,)).item())
+        # 训练: 在 [train_loop_min, max_loops] 内按权重采样圈数 (2..4)。
+        # 默认权重让最低圈数(2)概率减半, 3/4 均等 -> 降低浅循环的占比。
+        lo = int(self.cfg.train_loop_min)
+        hi = int(self.cfg.max_loops)
+        if hi < lo:
+            return lo
+        w = self.cfg.loop_sample_weights
+        if w is None or len(w) != (hi - lo + 1):
+            w = (1.0,) + (2.0,) * (hi - lo)
+        probs = torch.tensor(w, dtype=torch.float32)
+        probs = probs / probs.sum()
+        return lo + int(torch.multinomial(probs, 1).item())
 
     def _dense(self, slots, row: int) -> torch.Tensor:
         """RMSNorm-normalised mix of earlier stage outputs, gated by zero-init weights."""
@@ -287,8 +385,11 @@ class FusionConv(nn.Module):
             acc = acc + self.dense_norm[i](slots[i]) * w[i]
         return acc * self.cfg.dense_scale
 
-    def forward(self, input_ids, targets=None, n_loops=None, collect_hidden=False):
+    def forward(self, input_ids, targets=None, n_loops=None, collect_hidden=False, word_ids=None):
         x0 = self.tok_emb(input_ids)
+        if self.ngram is not None:
+            # zero-gated at init -> strictly no-op; learned local memory after unlock
+            x0 = x0 + self.ngram(input_ids, word_ids).to(x0.dtype)
         h = x0
         hiddens = []
         if self.head_attn is not None:
@@ -335,11 +436,14 @@ class FusionConv(nn.Module):
     @torch.no_grad()
     def generate(self, input_ids, max_new_tokens=64, temperature=0.8, top_k=40,
                  eos_id=None, n_loops=None, repetition_penalty=1.1,
-                 memory=None, mem_boost=8.0, mem_hard=False):
+                 memory=None, mem_boost=8.0, mem_hard=False, word_ids=None):
         self.eval()
+        # 词通道: 初始 word_ids 来自分词; 新生成字符的 word_id 补 0
+        has_word = word_ids is not None and self.ngram is not None and self.ngram.use_word
         for _ in range(max_new_tokens):
             idx = input_ids[:, -self.cfg.max_seq:]
-            logits = self(idx, n_loops=n_loops)["logits"][:, -1, :]
+            wid = word_ids[:, -self.cfg.max_seq:] if has_word else None
+            logits = self(idx, n_loops=n_loops, word_ids=wid)["logits"][:, -1, :]
             if memory is not None:
                 logits = memory.apply(idx[0].tolist(), logits, boost=mem_boost, hard=mem_hard)
             if repetition_penalty != 1.0:
@@ -355,6 +459,8 @@ class FusionConv(nn.Module):
             probs = F.softmax(logits, dim=-1)
             nxt = torch.multinomial(probs, num_samples=1)
             input_ids = torch.cat([input_ids, nxt], dim=1)
+            if has_word:
+                word_ids = torch.cat([word_ids, torch.zeros_like(nxt)], dim=1)
             if eos_id is not None and (nxt == eos_id).all():
                 break
         return input_ids

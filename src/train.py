@@ -30,12 +30,24 @@ def load_data(split: str) -> np.ndarray:
     return np.memmap(path, dtype=np.uint16, mode="r")
 
 
-def get_batch(data: np.ndarray, batch: int, seq: int, rng: np.random.Generator):
+def load_wordids(split: str):
+    path = os.path.join(CLEAN, f"{split}.wordids.bin")
+    if os.path.exists(path):
+        return np.memmap(path, dtype=np.uint16, mode="r")
+    return None
+
+
+def get_batch(data: np.ndarray, batch: int, seq: int, rng: np.random.Generator,
+              words=None):
     n = len(data)
     ix = rng.integers(0, n - seq - 1, size=batch)
     x = np.stack([np.asarray(data[i:i + seq], dtype=np.int64) for i in ix])
     y = np.stack([np.asarray(data[i + 1:i + 1 + seq], dtype=np.int64) for i in ix])
-    return torch.from_numpy(x), torch.from_numpy(y)
+    w = None
+    if words is not None:
+        w = np.stack([np.asarray(words[i:i + seq], dtype=np.int64) for i in ix])
+        w = torch.from_numpy(w)
+    return torch.from_numpy(x), torch.from_numpy(y), w
 
 
 def cur_ratio(step: int, args) -> float:
@@ -55,28 +67,36 @@ def cur_ratio(step: int, args) -> float:
 def get_mixed_batch(sets, batch: int, seq: int, rng: np.random.Generator):
     """按样本级占比混采：批次内逐条决定来自哪个语料，切换期梯度更平滑。"""
     main, extra, p = sets
+    main_w, extra_w = (None, None)
+    if isinstance(main, tuple):
+        main, main_w = main
+    if isinstance(extra, tuple):
+        extra, extra_w = extra
     if extra is None or p <= 0.0:
-        return get_batch(main, batch, seq, rng)
+        return get_batch(main, batch, seq, rng, main_w)
     n_extra = int(rng.binomial(batch, min(1.0, p)))
     parts = []
     if n_extra:
-        parts.append(get_batch(extra, n_extra, seq, rng))
+        parts.append(get_batch(extra, n_extra, seq, rng, extra_w))
     if batch - n_extra:
-        parts.append(get_batch(main, batch - n_extra, seq, rng))
-    xs, ys = zip(*parts)
-    return torch.cat(xs), torch.cat(ys)
+        parts.append(get_batch(main, batch - n_extra, seq, rng, main_w))
+    xs = torch.cat([p[0] for p in parts])
+    ys = torch.cat([p[1] for p in parts])
+    ws = [p[2] for p in parts]
+    w = torch.cat(ws) if all(z is not None for z in ws) else None
+    return xs, ys, w
 
 
 @torch.no_grad()
-def evaluate(model, data, batch, seq, steps, rng=None, amp=False):
+def evaluate(model, data, batch, seq, steps, rng=None, amp=False, words=None):
     model.eval()
     if rng is None:
         rng = np.random.default_rng(12345)
     losses = []
     for _ in range(steps):
-        x, y = get_batch(data, batch, seq, rng)
+        x, y, w = get_batch(data, batch, seq, rng, words)
         with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp):
-            out = model(x, targets=y)
+            out = model(x, targets=y, word_ids=w)
         losses.append(float(out["loss"]))
     model.train()
     return float(np.mean(losses))
@@ -117,6 +137,10 @@ def main():
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--seq", type=int, default=128)
     ap.add_argument("--lr", type=float, default=2.0e-3)
+    ap.add_argument("--gate-lr-mult", type=float, default=20.0,
+                    help="软解锁 gate 相对 lr 的倍率")
+    ap.add_argument("--lr-restart", action="store_true",
+                    help="续训时按相对步数重新 warmup(软解锁推荐)")
     ap.add_argument("--d-model", type=int, default=384)
     ap.add_argument("--layers", type=int, default=3)
     ap.add_argument("--experts", type=int, default=6)
@@ -140,10 +164,17 @@ def main():
     ap.add_argument("--attn-window", type=int, default=128)
     ap.add_argument("--eval-every", type=int, default=200)
     ap.add_argument("--save-every", type=int, default=100)
+    ap.add_argument("--loop-weights", type=str, default="",
+                    help="训练 loop 圈数(2..4)采样权重, 逗号分隔如 '1,2,2'; "
+                         "默认 '1,2,2' 即降低 2 的概率。会写入 ckpt cfg")
     ap.add_argument("--resume", type=str, default="")
+    ap.add_argument("--use-ckpt-cfg", action="store_true",
+                    help="从 resume ckpt 的 cfg 重建模型结构(软解锁加宽/ngram 必用)")
     ap.add_argument("--tag", type=str, default="cn")
     # 流式数据课程：按 step 平滑提升高知识密度语料（wiki）的采样占比
     ap.add_argument("--wiki-bin", type=str, default="")
+    ap.add_argument("--wiki-wordids", type=str, default="",
+                    help="extra 流的 wordids.bin 路径（默认读 clean_cn/wiki.wordids.bin）")
     ap.add_argument("--cur-start", type=int, default=0)
     ap.add_argument("--cur-peak", type=int, default=0)
     ap.add_argument("--cur-end", type=int, default=0)
@@ -166,31 +197,83 @@ def main():
               f"peak={args.cur_peak} max={args.cur_max} end={args.cur_end} decay={args.cur_decay}")
     print(f"[data] train={len(train):,} val={len(val):,} tokens vocab={tok.vocab_size}")
 
-    cfg = Config(
-        vocab_size=tok.vocab_size, d_model=args.d_model, n_layers=args.layers,
-        n_heads=args.d_model // 32, n_kv_heads=2, head_dim=32,
-        ffn_hidden=args.ffn, max_seq=args.seq,
-        attn_type=args.attn, use_moe=not args.no_moe, use_mtp=True, use_hyper=True,
-        n_experts=args.experts, expert_hidden=args.expert_hidden,
-        mor=not args.no_mor, n_recursions=args.recursions,
-        layer_pattern=args.pattern, loop_start=args.loop_start, loop_end=args.loop_end,
-        conv_kernel=args.conv_kernel, use_conv="conv" in args.pattern,
-        use_head_attn=args.head_attn, use_tail_attn=args.tail_attn,
-        attn_window=args.attn_window, use_dense=args.dense,
-    )
+    ck_cfg = None
+    if args.use_ckpt_cfg and args.resume and os.path.exists(args.resume):
+        _ck = torch.load(args.resume, map_location="cpu", weights_only=False)
+        ck_cfg = dict(_ck["cfg"])
+        del _ck
+
+    if ck_cfg is not None:
+        # 软解锁/加宽 ckpt: 完全按 ckpt 结构重建, 保证 shape 对齐
+        cfg = Config(**ck_cfg)
+        cfg.max_seq = max(cfg.max_seq, args.seq)
+        print(f"[model] cfg from ckpt: d={cfg.d_model} ffn={cfg.ffn_hidden} "
+              f"ngram={cfg.use_ngram} word_ngram={cfg.use_word_ngram}")
+    else:
+        cfg = Config(
+            vocab_size=tok.vocab_size, d_model=args.d_model, n_layers=args.layers,
+            n_heads=args.d_model // 32, n_kv_heads=2, head_dim=32,
+            ffn_hidden=args.ffn, max_seq=args.seq,
+            attn_type=args.attn, use_moe=not args.no_moe, use_mtp=True, use_hyper=True,
+            n_experts=args.experts, expert_hidden=args.expert_hidden,
+            mor=not args.no_mor, n_recursions=args.recursions,
+            layer_pattern=args.pattern, loop_start=args.loop_start, loop_end=args.loop_end,
+            conv_kernel=args.conv_kernel, use_conv="conv" in args.pattern,
+            use_head_attn=args.head_attn, use_tail_attn=args.tail_attn,
+            attn_window=args.attn_window, use_dense=args.dense,
+        )
+    # 训练 loop 圈数采样权重: CLI 覆盖 -> 写进 cfg -> 随 ckpt 保存, 续训可复现
+    if args.loop_weights:
+        cfg.loop_sample_weights = tuple(float(x) for x in args.loop_weights.split(","))
+    if cfg.loop_sample_weights is None:
+        # 默认降低最低圈数(2)的概率: 2:3:4 = 1:2:2 -> P(2)=20%, P(3)=P(4)=40%
+        cfg.loop_sample_weights = (1.0, 2.0, 2.0)
+    n_loop_vals = int(cfg.max_loops) - int(cfg.train_loop_min) + 1
+    if len(cfg.loop_sample_weights) != n_loop_vals:
+        raise ValueError(f"--loop-weights 需 {n_loop_vals} 个值(对应 {cfg.train_loop_min}..{cfg.max_loops}), "
+                         f"got {cfg.loop_sample_weights}")
+    print(f"[loop] 采样范围 {cfg.train_loop_min}..{cfg.max_loops} 权重={cfg.loop_sample_weights}")
+
     model = build_model(cfg)
     n_params = sum(p.numel() for p in model.parameters())
     print(f"[model] params={n_params:,} cfg={cfg}")
 
-    decay, no_decay = [], []
+    # 词级通道所需 word_ids（与 char bin 等长的平行语料）
+    use_word = bool(cfg.use_ngram and cfg.use_word_ngram)
+    train_w = val_w = wiki_w = None
+    if use_word:
+        train_w = load_wordids("train")
+        val_w = load_wordids("val")
+        if wiki is not None:
+            if args.wiki_wordids and os.path.exists(args.wiki_wordids):
+                wiki_w = np.memmap(args.wiki_wordids, dtype=np.uint16, mode="r")
+                print(f"[wordids] extra(from flag)={args.wiki_wordids} len={len(wiki_w):,}")
+            else:
+                wiki_w = load_wordids("wiki")
+        print(f"[wordids] train={'OK' if train_w is not None else 'MISSING'} "
+              f"val={'OK' if val_w is not None else 'MISSING'} "
+              f"wiki={'OK' if wiki_w is not None else 'MISSING'}")
+        if train_w is None:
+            raise RuntimeError("启用词通道但缺 train.wordids.bin，先跑 build_wordids.py")
+
+    decay, no_decay, gate_params = [], [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        (no_decay if p.ndim < 2 or "norm" in name or "bias" in name else decay).append(p)
+        if name.endswith(".gate") or name.endswith(".wgate"):
+            gate_params.append(p)               # 软解锁门控: 单独高学习率
+        elif p.ndim < 2 or "norm" in name or "bias" in name:
+            no_decay.append(p)
+        else:
+            decay.append(p)
     opt = torch.optim.AdamW([
         {"params": decay, "weight_decay": 0.05},
         {"params": no_decay, "weight_decay": 0.0},
+        {"params": gate_params, "weight_decay": 0.0, "lr": args.lr * args.gate_lr_mult},
     ], lr=args.lr, betas=(0.9, 0.95), eps=1e-8)
+    if gate_params:
+        print(f"[opt] gate params={len(gate_params)} lr={args.lr * args.gate_lr_mult:.2e} "
+              f"(x{args.gate_lr_mult})")
     train_model = torch.compile(model, mode="reduce-overhead") if args.compile else model
 
     metrics = []
@@ -201,11 +284,13 @@ def main():
         if missing or unexpected:
             print(f"[resume] missing={len(missing)} unexpected={len(unexpected)} "
                   f"(新模块保持封印初始化)")
-        if "opt" in ck:
+        if ck.get("opt") is not None:
             try:
                 load_opt_prefix(opt, ck["opt"])
             except (ValueError, KeyError):
                 print("[resume] 结构已变，优化器动量重置（Adam 会在 ~百步内重新自适应）")
+        else:
+            print("[resume] ckpt 无优化器状态，动量重置（软解锁起点，正常）")
         start_step = int(ck.get("step", 0))
         metrics = ck.get("metrics", [])
         if "rng" in ck:
@@ -227,14 +312,18 @@ def main():
 
     t0 = time.time()
     model.train()
+    total_lr_steps = (args.steps - start_step) if args.lr_restart else args.steps
     for step in range(start_step, args.steps):
-        lr = lr_at(step, args.steps, args.lr)
-        for g in opt.param_groups:
-            g["lr"] = lr
+        lr_step = (step - start_step) if args.lr_restart else step
+        lr = lr_at(lr_step, total_lr_steps, args.lr)
+        for gi, g in enumerate(opt.param_groups):
+            g["lr"] = lr * (args.gate_lr_mult if gi == 2 and gate_params else 1.0)
         p_cur = cur_ratio(step, args)
-        x, y = get_mixed_batch((train, wiki, p_cur), args.batch, args.seq, rng)
+        main_set = (train, train_w) if train_w is not None else train
+        extra_set = (wiki, wiki_w) if wiki is not None and wiki_w is not None else (wiki, None) if wiki is not None else None
+        x, y, w = get_mixed_batch((main_set, extra_set, p_cur), args.batch, args.seq, rng)
         with torch.autocast("cpu", dtype=torch.bfloat16, enabled=args.amp):
-            out = train_model(x, targets=y)
+            out = train_model(x, targets=y, word_ids=w)
         loss = out["loss"]
         opt.zero_grad(set_to_none=True)
         loss.backward()
@@ -259,10 +348,14 @@ def main():
                 print(f"[step] {rec}")
 
         if args.eval_every and step > 0 and step % args.eval_every == 0:
-            vl = evaluate(model, val, args.batch, args.seq, 30, amp=args.amp)
+            vl = evaluate(model, val, args.batch, args.seq, 30, amp=args.amp, words=val_w)
             model.train()
             ppl = math.exp(min(vl, 20))
             rec = {"step": step, "val_loss": round(vl, 4), "val_ppl": round(ppl, 2)}
+            if getattr(model, "ngram", None) is not None:
+                rec["g_char"] = round(float(model.ngram.gate.item()), 5)
+                if model.ngram.use_word:
+                    rec["g_word"] = round(float(model.ngram.wgate.item()), 5)
             metrics.append(rec)
             print(f"[eval] {rec}")
         if args.save_every and (step + 1) % args.save_every == 0:
@@ -273,7 +366,7 @@ def main():
         t0 = time.time()
 
     # final eval + generation sample
-    vl = evaluate(model, val, args.batch, args.seq, 40, amp=args.amp)
+    vl = evaluate(model, val, args.batch, args.seq, 40, amp=args.amp, words=val_w)
     prompt = "<|user|>计算 12 + 35 等于多少？<|assistant|>"
     ids = torch.tensor([tok.encode(prompt)], dtype=torch.long)
     gen = model.generate(ids, max_new_tokens=60, temperature=0.7, top_k=20, eos_id=tok.eos_id)
